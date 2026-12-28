@@ -218,6 +218,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggle() {
         if speaker.active { return speaker.stop() }
+        guard AXIsProcessTrusted() else {
+            alert("Accessibility access needed",
+                  "Enable SpeakSel in System Settings → Privacy & Security → Accessibility so it can read the selected text.")
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            return
+        }
         selectedText { [weak self] text in
             guard let self, let text else { return NSSound.beep() }
             self.speaker.speak(text, rate: self.rate)

@@ -26,7 +26,10 @@ cat > $APP/Contents/Info.plist <<'EOF'
 </plist>
 EOF
 
-codesign --force --sign - --identifier com.bob.speaksel $APP
+# A stable signing identity keeps the Accessibility grant across rebuilds; ad-hoc signing loses it every time.
+SIGN_ID="${SIGN_ID:-SpeakSel Local Signing}"
+security find-identity -p codesigning | grep -q "\"$SIGN_ID\"" || SIGN_ID=-
+codesign --force --sign "$SIGN_ID" --identifier com.bob.speaksel $APP
 pkill -x SpeakSel || true
 rm -rf /Applications/SpeakSel.app && cp -R $APP /Applications/
 open /Applications/SpeakSel.app

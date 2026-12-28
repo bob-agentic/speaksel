@@ -25,7 +25,15 @@ Then:
 1. Grant **Accessibility** access: System Settings → Privacy & Security → Accessibility → SpeakSel. It's needed to read the selected text.
 2. Disable the system's "Speak selection" shortcut (System Settings → Accessibility → Spoken Content) so it doesn't clash with ⌥S.
 
-The app is ad-hoc signed, so after every rebuild you need to toggle SpeakSel off and on again in Accessibility.
+macOS ties the Accessibility grant to the code signature. With ad-hoc signing you must re-grant after every rebuild. To avoid that, create a self-signed code signing certificate named `SpeakSel Local Signing` in your login keychain (or set `SIGN_ID` to any identity you have); `build.sh` uses it automatically:
+
+```sh
+printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=SpeakSel Local Signing\n[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:false\n' > /tmp/cert.cnf
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config /tmp/cert.cnf -keyout /tmp/k.pem -out /tmp/c.pem
+openssl pkcs12 -export -legacy -inkey /tmp/k.pem -in /tmp/c.pem -out /tmp/s.p12 -passout pass:x
+security import /tmp/s.p12 -k ~/Library/Keychains/login.keychain-db -P x -T /usr/bin/codesign
+rm /tmp/k.pem /tmp/s.p12
+```
 
 ## Notes
 
