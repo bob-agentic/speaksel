@@ -58,44 +58,82 @@ func chunks(of text: String) -> [Chunk] {
 
 // MARK: - Synthesis and playback
 
-func synthesize(_ c: Chunk, rate: Double) -> Data? {
+let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)! // Edge returns 24 kHz mono
+let cache: NSCache<NSString, AVAudioPCMBuffer> = { let c = NSCache<NSString, AVAudioPCMBuffer>(); c.totalCostLimit = 20 << 20; return c }()
+
+/// Synthesizes a chunk to PCM, trimmed of Edge's padding (~0.15 s lead, ~1 s tail). Cached by voice, rate and text.
+func synthesize(_ c: Chunk, rate: Double) -> AVAudioPCMBuffer? {
+    let pct = Int(((rate - 1) * 100).rounded())
+    let rateArg = "--rate=\(pct >= 0 ? "+" : "")\(pct)%"
+    let key = "\(c.voice)|\(rateArg)|\(c.text)" as NSString
+    if let hit = cache.object(forKey: key) { return hit }
     guard let edgeTTS else { return nil }
+
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp3")
+    defer { try? FileManager.default.removeItem(at: url) }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: edgeTTS)
-    let pct = Int(((rate - 1) * 100).rounded())
-    p.arguments = ["--voice", c.voice, "--rate=\(pct >= 0 ? "+" : "")\(pct)%", "--text=\(c.text)"]
-    let out = Pipe()
-    p.standardOutput = out
+    p.arguments = ["--voice", c.voice, rateArg, "--text=\(c.text)", "--write-media", url.path]
+    p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { return nil }
-    let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
-    return p.terminationStatus == 0 && !data.isEmpty ? data : nil
+    guard p.terminationStatus == 0, let file = try? AVAudioFile(forReading: url), file.processingFormat == format,
+          let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length)),
+          (try? file.read(into: buf)) != nil else { return nil }
+
+    let d = buf.floatChannelData![0], n = Int(buf.frameLength)
+    var lo = 0, hi = n
+    while lo < n, abs(d[lo]) < 0.01 { lo += 1 }
+    while hi > lo, abs(d[hi - 1]) < 0.01 { hi -= 1 }
+    lo = max(0, lo - 720) // keep 30 ms before speech
+    hi = min(n, hi + 2400) // and 100 ms after, for a natural release
+    guard hi > lo, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(hi - lo)) else { return nil }
+    out.frameLength = AVAudioFrameCount(hi - lo)
+    out.floatChannelData![0].update(from: d + lo, count: hi - lo)
+    cache.setObject(out, forKey: key, cost: (hi - lo) * 4)
+    return out
 }
 
-final class Speaker: NSObject, AVAudioPlayerDelegate {
+final class Speaker {
     var onStateChange: (Bool) -> Void = { _ in }
     private let queue: OperationQueue = { let q = OperationQueue(); q.maxConcurrentOperationCount = 3; return q }()
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    private let gap: AVAudioPCMBuffer = { // pause between sentences
+        let b = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 6000)!
+        b.frameLength = 6000
+        b.floatChannelData![0].update(repeating: 0, count: 6000)
+        return b
+    }()
     private var generation = 0
-    private var results: [Data?] = []
+    private var buffers: [AVAudioPCMBuffer?] = []
+    private var done: [Bool] = []
     private var next = 0
-    private var failed = 0
-    private var player: AVAudioPlayer?
+    private var scheduled = 0
+    private var playing = 0
     private(set) var active = false { didSet { if active != oldValue { onStateChange(active) } } }
+
+    init() {
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+    }
 
     func speak(_ text: String, rate: Double) {
         stop()
         let parts = chunks(of: text)
         guard !parts.isEmpty else { return }
         let gen = generation
-        results = Array(repeating: nil, count: parts.count)
+        buffers = Array(repeating: nil, count: parts.count)
+        done = Array(repeating: false, count: parts.count)
         active = true
         for (i, c) in parts.enumerated() {
             queue.addOperation { [weak self] in
-                let data = synthesize(c, rate: rate) ?? Data()
+                let buf = synthesize(c, rate: rate)
                 DispatchQueue.main.async {
                     guard let self, gen == self.generation else { return }
-                    self.results[i] = data
+                    self.buffers[i] = buf
+                    self.done[i] = true
                     self.pump()
                 }
             }
@@ -105,35 +143,39 @@ final class Speaker: NSObject, AVAudioPlayerDelegate {
     func stop() {
         generation += 1
         queue.cancelAllOperations()
-        player?.stop()
-        player = nil
-        results = []
+        node.stop()
+        engine.stop()
+        buffers = []
+        done = []
         next = 0
-        failed = 0
+        scheduled = 0
+        playing = 0
         active = false
     }
 
     private func pump() {
-        while player == nil, next < results.count, let data = results[next] {
-            next += 1
-            if let p = try? AVAudioPlayer(data: data) {
-                p.delegate = self
-                p.play()
-                player = p
-            } else {
-                failed += 1
+        let gen = generation
+        while next < done.count, done[next] {
+            defer { next += 1 }
+            guard let buf = buffers[next] else { continue }
+            buffers[next] = nil
+            if !engine.isRunning { try? engine.start() }
+            if scheduled > 0 { node.scheduleBuffer(gap) }
+            scheduled += 1
+            playing += 1
+            node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, gen == self.generation else { return }
+                    self.playing -= 1
+                    self.pump()
+                }
             }
+            node.play()
         }
-        if player == nil, next == results.count {
-            if failed == results.count { NSSound.beep() }
-            active = false
+        if next == done.count, playing == 0 {
+            if scheduled == 0 { NSSound.beep() }
+            stop()
         }
-    }
-
-    func audioPlayerDidFinishPlaying(_ p: AVAudioPlayer, successfully _: Bool) {
-        guard p === player else { return }
-        player = nil
-        pump()
     }
 }
 
